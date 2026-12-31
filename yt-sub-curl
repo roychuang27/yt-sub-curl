@@ -1,0 +1,946 @@
+#!/usr/bin/env python3
+"""yt-sub-curl — fetch a YouTube transcript like curl fetches a URL.
+
+Curl-like behaviour:
+  * The transcript is streamed to stdout, so it can be piped onward.
+  * Progress and status messages go to stderr.
+  * -o FILE writes to a file instead of stdout; -O names the file after the video.
+  * -s/--silent suppresses progress and errors; -S/--show-error restores errors.
+  * -#/--progress-bar shows a simple progress bar while transcribing.
+
+Workflow:
+  1. Fetch video metadata with yt-dlp.
+  2. If human-made subtitles exist, choose a language (prompting on the
+     terminal when several are available; -l preselects one) and download
+     them. YouTube auto-generated captions are ignored.
+  3. Otherwise download the best audio stream and transcribe it with Whisper
+     in its original spoken language (never translated; faster-whisper,
+     large-v3-turbo, CUDA when available, CPU fallback).
+  4. Stream the transcript to stdout, or save it with -o/-O.
+
+The speech-to-text environment lives in ~/.local/share/yt-sub-curl/venv and
+is bootstrapped automatically on first use.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+APP_DIR = Path.home() / ".local/share/yt-sub-curl"
+VENV_DIR = APP_DIR / "venv"
+VENV_PY = VENV_DIR / "bin/python"
+CUDA_COMPAT_DIR = APP_DIR / "cuda-compat"
+DEFAULT_MODEL = "large-v3-turbo"
+STT_WORKER_FLAG = "__stt__"
+PROG = "yt-sub-curl"
+VERSION = "1.0.0"
+# Subtitle formats yt-dlp should try, most structured/clean first.
+SUB_FORMATS = "json3/vtt/srt/ttml/srv3/best"
+
+SILENT = False
+SHOW_ERROR = False
+
+
+def log(msg: str = "") -> None:
+    if not SILENT:
+        print(msg, file=sys.stderr, flush=True)
+
+
+def die(msg: str, code: int = 1) -> "None":
+    if not SILENT or SHOW_ERROR:
+        print(f"{PROG}: error: {msg}", file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+# --------------------------------------------------------------------------
+# Text / timestamp helpers
+# --------------------------------------------------------------------------
+
+_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+def clean_line(s: str) -> str:
+    s = html.unescape(s)
+    s = _TAG_RE.sub("", s)
+    s = _WS_RE.sub(" ", s)
+    return s.strip()
+
+
+def parse_ts(value) -> float:
+    """Parse 'HH:MM:SS.mmm', 'MM:SS.mmm', '1:02.5', '12.3s' or seconds."""
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    v = str(value).strip().rstrip("s")
+    if not v:
+        return 0.0
+    v = v.replace(",", ".")
+    sec = 0.0
+    try:
+        for part in v.split(":"):
+            sec = sec * 60 + float(part)
+    except ValueError:
+        return 0.0
+    return max(0.0, sec)
+
+
+def fmt_ts(sec: float) -> str:
+    total = int(max(0.0, float(sec or 0.0)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+# --------------------------------------------------------------------------
+# Subtitle file parsers -> list[(start_seconds, text)]
+# --------------------------------------------------------------------------
+
+def parse_json3(text: str):
+    items = []
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return items
+    prev = None
+    for ev in data.get("events", []):
+        segs = ev.get("segs") or []
+        raw = "".join(seg.get("utf8", "") for seg in segs if isinstance(seg, dict))
+        line = _WS_RE.sub(" ", html.unescape(raw)).strip()
+        if not line or line == prev:
+            continue
+        prev = line
+        items.append(((ev.get("tStartMs") or 0) / 1000.0, line))
+    return items
+
+
+def parse_vtt(text: str):
+    items = []
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    cue_re = re.compile(
+        r"^\s*((?:\d{1,3}:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d{1,3}:)?\d{1,2}:\d{2}[.,]\d{1,3})"
+    )
+    prev_lines: set[str] = set()
+    i = 0
+    while i < len(lines):
+        m = cue_re.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        start = parse_ts(m.group(1))
+        i += 1
+        payload = []
+        while i < len(lines) and lines[i].strip() != "":
+            payload.append(lines[i])
+            i += 1
+        cleaned = [c for c in (clean_line(ln) for ln in payload) if c]
+        new = [c for c in cleaned if c not in prev_lines]
+        prev_lines = set(cleaned)
+        if new:
+            items.append((start, " ".join(new)))
+    return items
+
+
+def parse_srt(text: str):
+    items = []
+    blocks = re.split(r"\n\s*\n", text.replace("\r\n", "\n").replace("\r", "\n"))
+    ts_re = re.compile(
+        r"((?:\d{1,3}:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d{1,3}:)?\d{1,2}:\d{2}[.,]\d{1,3})"
+    )
+    prev_lines: set[str] = set()
+    for block in blocks:
+        blines = [b for b in block.split("\n") if b.strip() != ""]
+        ts_idx = None
+        start = 0.0
+        for idx, b in enumerate(blines):
+            m = ts_re.search(b)
+            if m:
+                ts_idx = idx
+                start = parse_ts(m.group(1))
+                break
+        if ts_idx is None:
+            continue
+        cleaned = [c for c in (clean_line(ln) for ln in blines[ts_idx + 1:]) if c]
+        new = [c for c in cleaned if c not in prev_lines]
+        prev_lines = set(cleaned)
+        if new:
+            items.append((start, " ".join(new)))
+    return items
+
+
+def parse_ttml(text: str):
+    items = []
+    text = re.sub(r"(?i)<br\s*/?>", " ", text)
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return items
+    prev = None
+    for el in root.iter():
+        if el.tag.rsplit("}", 1)[-1] != "p":
+            continue
+        start = el.attrib.get("begin") or el.attrib.get("t") or "0"
+        line = clean_line("".join(el.itertext()))
+        if line and line != prev:
+            prev = line
+            items.append((parse_ts(start), line))
+    return items
+
+
+def parse_srv3(text: str):
+    items = []
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return items
+    prev = None
+    for el in root.iter():
+        if el.tag.rsplit("}", 1)[-1] != "text":
+            continue
+        line = clean_line("".join(el.itertext()))
+        if line and line != prev:
+            prev = line
+            items.append((parse_ts(el.attrib.get("start")), line))
+    return items
+
+
+def parse_subtitle_file(path: Path):
+    text = path.read_text(encoding="utf-8", errors="replace")
+    suffix = path.suffix.lower()
+    head = text.lstrip()[:200]
+    if suffix == ".json3" or head.startswith("{"):
+        return parse_json3(text)
+    if suffix == ".vtt" or head.startswith("WEBVTT"):
+        return parse_vtt(text)
+    if suffix == ".srt":
+        return parse_srt(text)
+    if suffix in (".ttml", ".xml") or "<tt" in head.lower():
+        return parse_ttml(text)
+    if suffix == ".srv3" or "<timedtext" in head.lower():
+        return parse_srv3(text)
+    return parse_vtt(text)
+
+
+# --------------------------------------------------------------------------
+# Subtitle language selection
+# --------------------------------------------------------------------------
+
+def keys_ranked(keys, desired: str):
+    """Order language keys by how well they match `desired` (e.g. 'zh', 'en-US')."""
+    d = desired.strip().lower().replace("_", "-")
+    kl = [(k, k.lower()) for k in keys]
+    ranked: list[str] = []
+
+    def add(pred):
+        for k, low in kl:
+            if k not in ranked and pred(low):
+                ranked.append(k)
+
+    add(lambda low: low == d)
+    pref = {
+        "zh": ["zh-hant", "zh-tw", "zh-hk", "zh-hans", "zh-cn", "zh-sg", "zh"],
+        "en": ["en", "en-us", "en-gb"],
+        "pt": ["pt-br", "pt-pt", "pt"],
+    }.get(d)
+    if pref:
+        for p in pref:
+            add(lambda low, p=p: low == p)
+    add(lambda low: low.startswith(d + "-"))
+    base = d.split("-")[0]
+    add(lambda low: low == base or low.startswith(base + "-"))
+    return ranked
+
+
+def human_subtitle_langs(meta: dict) -> list[str]:
+    """Human-made subtitle language keys (never auto-captions or live chat)."""
+    subs = meta.get("subtitles") or {}
+    keys = []
+    for k, fmts in subs.items():
+        if k.lower().startswith("live_chat"):
+            continue
+        if isinstance(fmts, list) and fmts:
+            keys.append(k)
+    return sorted(keys)
+
+
+def default_subtitle_lang(keys, orig: str) -> str:
+    """Default human subtitle language: video language, then English, then first."""
+    if orig:
+        r = keys_ranked(keys, orig)
+        if r:
+            return r[0]
+    r = keys_ranked(keys, "en")
+    if r:
+        return r[0]
+    return sorted(keys)[0]
+
+
+def choose_subtitle_lang(keys: list[str], orig: str, requested: str | None) -> str | None:
+    """Pick a human subtitle language, prompting the user when interactive."""
+    if not keys:
+        return None
+    if requested:
+        r = keys_ranked(keys, requested)
+        if r:
+            return r[0]
+        log(f"No human subtitles matching '{requested}'; available: {', '.join(keys)}")
+        return None
+
+    default = default_subtitle_lang(keys, orig)
+    if len(keys) == 1:
+        return default
+
+    tty_in = tty_out = None
+    if not SILENT:
+        try:
+            tty_in = open("/dev/tty", "r", encoding="utf-8", errors="replace")
+            try:
+                tty_out = open("/dev/tty", "w", encoding="utf-8")
+            except OSError:
+                tty_in.close()
+                tty_in = None
+        except OSError:
+            pass
+        if tty_in is None and sys.stdin.isatty() and sys.stderr.isatty():
+            tty_in, tty_out = sys.stdin, sys.stderr
+
+    if tty_in is None:
+        # Non-interactive (or -s): notify which languages exist, use the default.
+        log(f"Human subtitle languages available: {', '.join(keys)}")
+        log(f"Using human subtitles: {default} (choose another with -l LANG)")
+        return default
+
+    try:
+        tty_out.write("\nHuman subtitle languages available:\n")
+        for i, k in enumerate(keys, 1):
+            mark = "  (default)" if k == default else ""
+            tty_out.write(f"  {i}) {k}{mark}\n")
+        tty_out.flush()
+        while True:
+            tty_out.write(f"Choose subtitle language [1-{len(keys)}] (Enter = {default}): ")
+            tty_out.flush()
+            answer = tty_in.readline()
+            if not answer:
+                choice = default
+                break
+            answer = answer.strip()
+            if not answer:
+                choice = default
+                break
+            choice = None
+            if answer.isdigit() and 1 <= int(answer) <= len(keys):
+                choice = keys[int(answer) - 1]
+            else:
+                for k in keys:
+                    if answer.lower() == k.lower():
+                        choice = k
+                        break
+                if choice is None:
+                    r = keys_ranked(keys, answer)
+                    if r:
+                        choice = r[0]
+            if choice is not None:
+                break
+            tty_out.write(
+                f"Invalid choice '{answer}'. Enter a number 1-{len(keys)} or a language code.\n"
+            )
+            tty_out.flush()
+        tty_out.write(f"Selected subtitle language: {choice}\n")
+        tty_out.flush()
+        return choice
+    finally:
+        for fh in (tty_in, tty_out):
+            if fh is not None and fh not in (sys.stdin, sys.stderr):
+                fh.close()
+
+
+# --------------------------------------------------------------------------
+# yt-dlp helpers
+# --------------------------------------------------------------------------
+
+def yt_dlp_bin() -> str:
+    exe = shutil.which("yt-dlp")
+    if not exe:
+        die("yt-dlp not found in PATH. Install it first (e.g. pacman -S yt-dlp).")
+    return exe
+
+
+def run_download_cmd(cmd: list[str]):
+    """Run yt-dlp: show its progress on stderr (or silence it with -s)."""
+    if SILENT:
+        cmd = cmd + ["--quiet", "--no-progress"]
+        if SHOW_ERROR:
+            return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=sys.stderr)
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # yt-dlp writes info/progress lines to stdout; forward them to stderr so our
+    # stdout stays pure transcript.
+    return subprocess.run(cmd, stdout=sys.stderr, stderr=sys.stderr)
+
+
+def fetch_metadata(url: str) -> dict:
+    log("Fetching video info...")
+    res = subprocess.run(
+        [yt_dlp_bin(), "--force-ipv4", "--no-playlist", "--no-warnings", "-J", url],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        err = "\n".join(res.stderr.strip().splitlines()[-6:]) or "(no stderr)"
+        die(f"yt-dlp could not read video info:\n{err}")
+    try:
+        meta = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        die("yt-dlp returned unexpected output while reading video info.")
+    if meta.get("_type") in ("playlist", "multi_video"):
+        die("This URL is a playlist; pass a single video URL.")
+    return meta
+
+
+def download_subtitle(url: str, lang_key: str, workdir: Path):
+    cmd = [
+        yt_dlp_bin(), "--force-ipv4", "--no-playlist", "--no-warnings", "--skip-download",
+        "--write-subs",
+        "--sub-langs", f"^{re.escape(lang_key)}$",
+        "--sub-format", SUB_FORMATS,
+        "-o", str(workdir / "sub.%(ext)s"),
+        url,
+    ]
+    res = run_download_cmd(cmd)
+    files = sorted(p for p in workdir.glob("sub.*") if p.is_file() and not p.name.endswith(".part"))
+    if res.returncode != 0 or not files:
+        log(f"Subtitle download failed for '{lang_key}'.")
+        return None
+    return files[0]
+
+
+def download_audio(url: str, workdir: Path) -> Path:
+    log("Downloading audio...")
+    cmd = [
+        yt_dlp_bin(), "--force-ipv4", "--no-playlist", "--no-warnings",
+        "-f", "bestaudio/best",
+        "-o", str(workdir / "audio.%(ext)s"),
+        url,
+    ]
+    res = run_download_cmd(cmd)
+    files = sorted(
+        p for p in workdir.glob("audio.*")
+        if p.is_file() and not p.name.endswith((".part", ".ytdl"))
+    )
+    if res.returncode != 0 or not files:
+        die("yt-dlp failed to download audio (see messages above).")
+    return files[0]
+
+
+# --------------------------------------------------------------------------
+# Speech-to-text environment (dedicated venv, auto-bootstrapped)
+# --------------------------------------------------------------------------
+
+def prepare_cuda_compat() -> bool:
+    """Expose system CUDA 13 cuBLAS under the .so.12 names CTranslate2 dlopens.
+
+    CTranslate2 is built for CUDA 12 and dlopens libcublas.so.12 /
+    libcublasLt.so.12. If nvidia-cublas-cu12 is not installed in the venv, but
+    the system only has CUDA 13 libraries, symlink them under the names
+    CTranslate2 expects and put that directory on LD_LIBRARY_PATH for the
+    worker only. If nothing is available, CPU fallback still works.
+    """
+    CUDA_COMPAT_DIR.mkdir(parents=True, exist_ok=True)
+    linked = False
+    bases = [Path("/opt/cuda/lib64"), Path("/usr/local/cuda/lib64")]
+    for soname in ("libcublas.so.12", "libcublasLt.so.12"):
+        target = CUDA_COMPAT_DIR / soname
+        pip_lib = list(VENV_DIR.glob(f"lib/python*/site-packages/nvidia/cublas/lib/{soname}"))
+        if pip_lib:
+            if target.is_symlink() or target.exists():
+                target.unlink()
+            continue
+        if target.exists():
+            linked = True
+            continue
+        for base in bases:
+            for src in (base / soname.replace(".so.12", ".so.13"), base / soname):
+                if src.exists():
+                    target.symlink_to(src.resolve())
+                    linked = True
+                    break
+            if target.exists():
+                break
+    return linked
+
+
+def ensure_stt_env() -> None:
+    if VENV_PY.exists():
+        probe = subprocess.run(
+            [str(VENV_PY), "-c", "import faster_whisper, ctranslate2"],
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            return
+        log("Repairing speech-to-text environment...")
+        subprocess.run(
+            ["uv", "pip", "install", "--python", str(VENV_PY), "faster-whisper"],
+            check=True,
+        )
+        return
+    if not shutil.which("uv"):
+        die("uv is required to install faster-whisper (https://docs.astral.sh/uv/)")
+    log(f"First-time setup: installing faster-whisper into {VENV_DIR} ...")
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["uv", "venv", "--python", "3.12", str(VENV_DIR)], check=True)
+    subprocess.run(
+        ["uv", "pip", "install", "--python", str(VENV_PY), "faster-whisper"],
+        check=True,
+    )
+
+
+def normalize_lang(lang: str | None) -> str | None:
+    if not lang:
+        return None
+    return lang.strip().lower().replace("_", "-").split("-")[0]
+
+
+def worker_env() -> dict:
+    env = os.environ.copy()
+    # Plain HTTP downloads from the HF CDN; the Xet backend can stall silently.
+    env.setdefault("HF_HUB_DISABLE_XET", "1")
+    env.setdefault("HF_HUB_VERBOSITY", "error")
+    env.setdefault("PYTHONWARNINGS", "ignore")
+    if SILENT:
+        env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    if prepare_cuda_compat():
+        old = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{CUDA_COMPAT_DIR}:{old}" if old else str(CUDA_COMPAT_DIR)
+    return env
+
+
+def transcribe(audio: Path, target_file: Path | None, args) -> None:
+    """Run the STT worker. target_file=None -> worker streams lines to stdout."""
+    ensure_stt_env()
+    cfg = {
+        "model": args.model,
+        "language": normalize_lang(args.lang),
+        "device": args.device,
+        "compute_type": args.compute_type,
+        "batch_size": args.batch_size,
+        "timestamps": args.timestamps,
+        "silent": args.silent,
+        "show_error": args.show_error,
+        "progress_bar": args.progress_bar,
+    }
+    cmd = [
+        str(VENV_PY), str(Path(__file__).resolve()),
+        STT_WORKER_FLAG, str(audio), json.dumps(cfg),
+    ]
+    if target_file is None:
+        res = subprocess.run(cmd, env=worker_env())  # stdout inherited -> streams live
+    else:
+        with open(target_file, "w", encoding="utf-8") as fh:
+            res = subprocess.run(cmd, stdout=fh, env=worker_env())
+    if res.returncode != 0:
+        die("Speech-to-text failed (see messages above).")
+
+
+def stt_worker(audio_path: str, cfg: dict) -> int:
+    """Runs under the venv python: transcribe, stream text to stdout, progress to stderr."""
+    # Force IPv4 for model downloads: on this machine the IPv6 route to the HF
+    # CDN can stall at 0 bytes, while IPv4 works normally.
+    import socket
+    _orig_getaddrinfo = socket.getaddrinfo
+
+    def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        return _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+
+    socket.getaddrinfo = _ipv4_getaddrinfo
+
+    try:
+        import numpy as np
+        from faster_whisper import WhisperModel, BatchedInferencePipeline
+    except Exception as exc:  # pragma: no cover
+        print(f"{PROG}: cannot import faster_whisper: {exc}", file=sys.stderr)
+        return 1
+
+    silent = bool(cfg.get("silent"))
+    show_error = bool(cfg.get("show_error"))
+    ts = bool(cfg.get("timestamps"))
+    progress_bar = bool(cfg.get("progress_bar"))
+    model_name = cfg.get("model") or DEFAULT_MODEL
+    if model_name == "turbo":
+        model_name = "large-v3-turbo"
+    language = cfg.get("language")
+    device = cfg.get("device") or "auto"
+    requested_ct = cfg.get("compute_type") or None
+    batch_size = int(cfg.get("batch_size") or 0)
+
+    out = sys.stdout
+    err = sys.stderr
+    err_tty = bool(getattr(err, "isatty", lambda: False)())
+
+    def say(msg: str) -> None:
+        if not silent:
+            err.write(msg + "\n")
+            err.flush()
+
+    def fail(msg: str) -> None:
+        if not silent or show_error:
+            err.write(f"{PROG}: {msg}\n")
+            err.flush()
+
+    def clear_progress() -> None:
+        if not silent and err_tty:
+            err.write("\r\x1b[K")
+            err.flush()
+
+    # Decode to 16 kHz mono float32 PCM ourselves with ffmpeg. This bypasses
+    # faster-whisper's PyAV decode path (broken with newer PyAV versions) and
+    # feeds the model a numpy array directly.
+    def load_audio_16k(path: str):
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("ffmpeg not found in PATH (needed to decode audio)")
+        proc = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "error", "-i", path,
+             "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            lines = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+            detail = lines[-1] if lines else f"exit code {proc.returncode}"
+            raise RuntimeError(f"ffmpeg failed to decode audio: {detail}")
+        return np.frombuffer(proc.stdout, dtype=np.float32)
+
+    # Validate whisper language code; unknown -> auto-detect with a note.
+    if language:
+        try:
+            from faster_whisper.tokenizer import _LANGUAGE_CODES
+            if language not in _LANGUAGE_CODES:
+                say(f"Note: Whisper has no language code '{language}', using auto-detect.")
+                language = None
+        except Exception:
+            pass
+
+    try:
+        say("Decoding audio...")
+        audio = load_audio_16k(audio_path)
+        if audio.size == 0:
+            raise RuntimeError("decoded audio is empty")
+    except Exception as exc:
+        fail(str(exc))
+        return 1
+
+    if device == "cuda":
+        attempts = [("cuda", requested_ct or "float16")]
+        if not requested_ct:
+            attempts.append(("cuda", "int8_float16"))
+    elif device == "cpu":
+        attempts = [("cpu", requested_ct or "int8")]
+    else:  # auto
+        attempts = []
+        if shutil.which("nvidia-smi"):
+            attempts.append(("cuda", requested_ct or "float16"))
+            if not requested_ct:
+                attempts.append(("cuda", "int8_float16"))
+        attempts.append(("cpu", requested_ct or "int8"))
+
+    last_err = None
+    for dev, ct in attempts:
+        emitted = 0
+        try:
+            say(f"Loading Whisper model '{model_name}' on {dev} ({ct})...")
+            model = WhisperModel(model_name, device=dev, compute_type=ct)
+            common_kwargs = dict(
+                language=language,
+                task="transcribe",  # never translate; keep the spoken language as-is
+                beam_size=5,
+                vad_filter=True,
+                vad_parameters=dict(min_silence_duration_ms=500, speech_pad_ms=200),
+            )
+            if batch_size and batch_size > 1:
+                decoder = BatchedInferencePipeline(model=model)
+                segments, info = decoder.transcribe(
+                    audio, batch_size=batch_size, **common_kwargs
+                )
+            else:
+                segments, info = model.transcribe(audio, **common_kwargs)
+
+            total = float(getattr(info, "duration", 0) or 0)
+            lang_info = getattr(info, "language", None)
+            prob = getattr(info, "language_probability", None)
+            lang_note = f"{lang_info} ({prob:.0%})" if lang_info and prob else str(lang_info or "auto")
+            say(f"Transcribing [{dev}/{ct}, batch={batch_size or 'off'}, language: {lang_note}]...")
+
+            last_pct = -1
+            last_time = 0.0
+            for seg in segments:
+                text = _WS_RE.sub(" ", (seg.text or "")).strip()
+                if not text:
+                    continue
+                line = f"[{fmt_ts(seg.start)}] {text}" if ts else text
+                # Transcript -> stdout, streamed as each segment finishes.
+                out.write(line + "\n")
+                out.flush()
+                emitted += 1
+
+                # Progress -> stderr (updating line on a TTY, 10% steps otherwise).
+                if not silent:
+                    pos = float(seg.end or seg.start or 0)
+                    if total:
+                        pct = int(min(100, max(0, pos / total * 100)))
+                        if progress_bar:
+                            width = 24
+                            filled = int(round(width * pct / 100.0))
+                            bar = "#" * filled + "-" * (width - filled)
+                            msg = f"Transcribing [{bar}] {pct:3d}% [{fmt_ts(pos)}/{fmt_ts(total)}]"
+                        else:
+                            msg = f"Transcribing {pct:3d}% [{fmt_ts(pos)}/{fmt_ts(total)}]"
+                    else:
+                        pct = 0
+                        msg = f"Transcribing [{fmt_ts(pos)}]"
+                    if err_tty:
+                        err.write("\r" + msg + "\x1b[K")
+                        err.flush()
+                    else:
+                        now = time.time()
+                        if last_pct < 0 or pct - last_pct >= 10 or now - last_time >= 10:
+                            err.write(msg + "\n")
+                            err.flush()
+                            last_pct, last_time = pct, now
+
+            clear_progress()
+            say(f"Transcribed with faster-whisper '{model_name}' on {dev}/{ct} "
+                f"({emitted} segments, {total:.0f}s audio).")
+            return 0
+        except Exception as exc:
+            clear_progress()
+            last_err = exc
+            say(f"Transcription attempt on {dev}/{ct} failed: {exc}")
+            if emitted:
+                # Partial text already reached the output stream; don't duplicate it.
+                break
+            # On CUDA failure try the next fallback (another compute type, or CPU).
+            if dev == "cuda" and (dev, ct) != attempts[-1]:
+                say("Falling back...")
+                continue
+            break
+
+    fail(f"speech-to-text failed: {last_err}" if last_err else "speech-to-text failed")
+    return 1
+
+
+# --------------------------------------------------------------------------
+# Output helpers
+# --------------------------------------------------------------------------
+
+def remote_filename(meta: dict) -> str:
+    """curl -O style filename derived from the video title."""
+    base = (meta.get("title") or meta.get("id") or "transcript").strip()
+    base = re.sub(r"[/\\:*?\"<>|\x00-\x1f]", "_", base)
+    base = _WS_RE.sub(" ", base).strip(" .")
+    if not base:
+        base = str(meta.get("id") or "transcript")
+    if len(base) > 120:
+        base = base[:120].rstrip(" .")
+    return base + ".txt"
+
+
+def write_lines_to_file(dest: Path, lines: list[str]) -> None:
+    if str(dest.parent) not in ("", "."):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for ln in lines:
+            fh.write(ln + "\n")
+    os.replace(tmp, dest)
+
+
+def move_into_place(part: Path, dest: Path) -> None:
+    if str(dest.parent) not in ("", "."):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    try:
+        os.replace(part, tmp)
+    except OSError:
+        shutil.copyfile(part, tmp)
+    os.replace(tmp, dest)
+
+
+# --------------------------------------------------------------------------
+# Main CLI
+# --------------------------------------------------------------------------
+
+def tmp_base() -> str:
+    p = Path("/tmp/opencode")
+    if p.is_dir() and os.access(p, os.W_OK):
+        return str(p)
+    return tempfile.gettempdir()
+
+
+def parse_args(argv=None):
+    epilog = """\
+examples:
+  yt-sub-curl URL                            # transcript -> stdout, progress -> stderr
+  yt-sub-curl URL > transcript.txt           # save via redirection
+  yt-sub-curl -o transcript.txt URL          # save to file (atomic write)
+  yt-sub-curl -O URL                         # save as "<video title>.txt"
+  yt-sub-curl -sS URL | wc -w                # silent progress, errors still shown
+  yt-sub-curl -# -o transcript.txt URL       # progress bar while transcribing
+  yt-sub-curl -l zh -o notes/talk.txt URL    # choose Chinese subtitles / hint STT
+  yt-sub-curl --force-stt -m large-v3 URL    # skip subtitles, use Whisper
+  yt-sub-curl --timestamps URL
+"""
+    p = argparse.ArgumentParser(
+        prog=PROG,
+        description="Fetch a YouTube transcript like curl: human-made subtitles "
+                    "if they exist (prompts to choose a language when several "
+                    "are available; auto-generated captions are ignored), "
+                    "otherwise Whisper speech-to-text in the original spoken "
+                    "language (never translated). The transcript goes to "
+                    "stdout (pipe-friendly); progress goes to stderr.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("-V", "--version", action="version", version=f"{PROG} {VERSION}")
+    p.add_argument("url", help="YouTube video URL (single video)")
+    p.add_argument("-o", "--output", default=None, metavar="FILE",
+                   help="write transcript to FILE instead of stdout ('-' = stdout)")
+    p.add_argument("-O", "--remote-name", action="store_true",
+                   help='save to a file named "<video title>.txt" in the current directory')
+    p.add_argument("-l", "--lang",
+                   help="preferred human subtitle language (e.g. en, zh, zh-Hant, ja), "
+                        "skipping the interactive choice; also used as the Whisper "
+                        "language hint")
+    p.add_argument("-m", "--model", default=DEFAULT_MODEL,
+                   help=f"faster-whisper model name or HF repo id (default: {DEFAULT_MODEL})")
+    p.add_argument("--force-stt", action="store_true",
+                   help="skip subtitles and always transcribe audio with Whisper")
+    p.add_argument("--timestamps", action="store_true",
+                   help="prefix each line with its start timestamp")
+    p.add_argument("-s", "--silent", action="store_true",
+                   help="silent mode: suppress progress and error messages")
+    p.add_argument("-S", "--show-error", action="store_true",
+                   help="with -s, still show error messages")
+    p.add_argument("-#", "--progress-bar", action="store_true",
+                   help="show a simple progress bar while transcribing")
+    p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
+                   help="Whisper device (default: auto)")
+    p.add_argument("--compute-type", default=None,
+                   help="CTranslate2 compute type, e.g. float16, int8_float16, int8")
+    p.add_argument("--batch-size", type=int, default=8,
+                   help="Whisper batched-inference batch size; 0 disables batching (default: 8)")
+    p.add_argument("--keep", action="store_true",
+                   help="keep downloaded subtitle/audio working files and show their path")
+    return p.parse_args(argv)
+
+
+def main() -> int:
+    global SILENT, SHOW_ERROR
+
+    # Internal worker mode (runs inside the dedicated venv).
+    if len(sys.argv) >= 2 and sys.argv[1] == STT_WORKER_FLAG:
+        return stt_worker(sys.argv[2], json.loads(sys.argv[3]))
+
+    args = parse_args()
+    SILENT = args.silent
+    SHOW_ERROR = args.show_error
+    if args.batch_size < 1:
+        args.batch_size = 0
+    if args.remote_name and args.output is not None:
+        die("use either -o/--output or -O/--remote-name, not both")
+    to_stdout = args.output in (None, "-") and not args.remote_name
+
+    t0 = time.time()
+    workdir = Path(tempfile.mkdtemp(prefix=f"{PROG}-", dir=tmp_base()))
+    try:
+        meta = fetch_metadata(args.url)
+        title = meta.get("title") or meta.get("id") or "(untitled)"
+        dur = meta.get("duration")
+        dur_str = f" ({int(dur // 60)}:{int(dur % 60):02d})" if isinstance(dur, (int, float)) else ""
+        log(f"Video: {title}{dur_str}")
+
+        dest: Path | None = None
+        if not to_stdout:
+            dest = Path(remote_filename(meta)) if args.remote_name else Path(args.output).expanduser()
+
+        source = None
+        lines: list[str] = []
+
+        if not args.force_stt:
+            sub_langs = human_subtitle_langs(meta)
+            if sub_langs:
+                key = choose_subtitle_lang(sub_langs, meta.get("language") or "", args.lang)
+                if key:
+                    log(f"Found human subtitles: {key} -> downloading...")
+                    sub_path = download_subtitle(args.url, key, workdir)
+                    if sub_path:
+                        items = parse_subtitle_file(sub_path)
+                        lines = [
+                            (f"[{fmt_ts(t)}] {txt}" if args.timestamps else txt)
+                            for t, txt in items
+                            if txt.strip()
+                        ]
+                        if lines:
+                            source = f"human subtitles [{key}]"
+                        else:
+                            log("Subtitle file contained no usable text; falling back to speech-to-text.")
+                    else:
+                        log("Falling back to speech-to-text.")
+                else:
+                    log("Falling back to speech-to-text.")
+            else:
+                log("No human subtitles found (auto-captions are ignored) -> falling back to speech-to-text.")
+        else:
+            log("Skipping subtitles (--force-stt).")
+
+        if lines:
+            # Subtitles: stream lines to stdout or write file atomically.
+            if to_stdout:
+                for ln in lines:
+                    sys.stdout.write(ln + "\n")
+                sys.stdout.flush()
+            elif dest is not None:
+                write_lines_to_file(dest, lines)
+        else:
+            audio = download_audio(args.url, workdir)
+            log(f"Transcribing audio with Whisper ({args.model})...")
+            if to_stdout:
+                transcribe(audio, None, args)  # worker streams transcript to stdout
+            elif dest is not None:
+                part = workdir / "transcript.part"
+                transcribe(audio, part, args)
+                if not part.exists() or part.stat().st_size == 0:
+                    die("Transcription produced no text.")
+                lines = part.read_text(encoding="utf-8").splitlines()
+                move_into_place(part, dest)
+            source = f"Whisper ({args.model})"
+
+        elapsed = time.time() - t0
+        summary = f"Source: {source}"
+        if dest is not None:
+            summary += f" | Wrote {len(lines)} lines to {dest.resolve()}"
+        summary += f" | {elapsed:.1f}s"
+        log(summary)
+        return 0
+    except KeyboardInterrupt:
+        print(f"{PROG}: interrupted", file=sys.stderr)
+        return 130
+    finally:
+        if args.keep:
+            log(f"Kept working files in: {workdir}")
+        else:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

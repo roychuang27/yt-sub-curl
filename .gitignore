@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+build/
+dist/
+
+# Node / JS / TS
+node_modules/
+.pnpm-store/
+.tsbuildinfo
+*.tsbuildinfo
+
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+
+# IDE / OS / editor
+.idea/
+.vscode/
+.DS_Store
+*.swp
+
+# Local config, secrets and caches
+.env
+.env.*
+*.local.json
+.cache/
+
+# Large generated artifacts
+*.iso
+*.pkg.tar.zst
+*.vsix
+*.log
+logs/
